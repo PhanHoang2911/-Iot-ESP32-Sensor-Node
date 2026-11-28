@@ -2,3 +2,6 @@
 .vscode
 .idea
 *.pyc
+build/
+sdkconfig.old
+managed_components/
