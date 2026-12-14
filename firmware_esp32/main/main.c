@@ -7,12 +7,15 @@
  *
  * Hỗ trợ dùng chung 1 source code cho cả 2 Node:
  *  - NODE_PROFILE = 1 -> esp32_01 (SHT30 + PMS5003, co2_ppm = null)
- *  - NODE_PROFILE = 2 -> esp32_02 (SHT30 + CO2,     pm25_ug_m3 = null)
- *  - NODE_PROFILE = 3 -> esp32_01 (SHT30 thật + test giả lập cả PM2.5 & CO2 trên 1 ESP)
+ *  - NODE_PROFILE = 2 -> esp32_02 (SHT30 + EZO-CO2, pm25_ug_m3 = null)
+ *  - NODE_PROFILE = 3 -> esp32_01 (Test gộp SHT30 thật + mock PM2.5 & CO2 trên 1 ESP)
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <ctype.h>
 #include <time.h>
 #include <sys/time.h>
 #include "freertos/FreeRTOS.h"
@@ -27,6 +30,7 @@
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_sntp.h"
+#include "esp_http_client.h"
 #include "esp_mac.h"
 #include "esp_random.h"
 #include "nvs_flash.h"
@@ -40,16 +44,19 @@ static const char *TAG = "ESP32_NODE";
 // CẤU HÌNH CHẾ ĐỘ NODE & CẢM BIẾN
 // ==========================================
 // 1 = Node 1 ("esp32_01": SHT30 + PMS5003)
-// 2 = Node 2 ("esp32_02": SHT30 + CO2)
-// 3 = Test luồng trên 1 ESP ("esp32_01": SHT30 thật + cả PM2.5 & CO2)
-#define NODE_PROFILE            3
+// 2 = Node 2 ("esp32_02": SHT30 + EZO-CO2)
+// 3 = Test luồng trên 1 ESP ("esp32_01": SHT30 thật + mock PM2.5 & CO2)
+#define NODE_PROFILE            1
 
-// 1 = Bật giả lập giá trị cho cảm biến chưa gắn phần cứng để test gửi sang EMQX/Gateway
-// 0 = Cảm biến chưa có phần cứng sẽ gửi null đúng chuẩn báo cáo
+// 1 = Giả lập cảm biến khi chưa lắp phần cứng (hoặc chưa nhận được dữ liệu thật)
+// 0 = Cảm biến chưa lắp phần cứng sẽ gửi null đúng chuẩn báo cáo M0/M1
 #define ENABLE_MOCK_SENSORS     1
 
-// 1 = Đọc PMS5003 thật qua UART2 (GPIO 16/17); 0 = chưa lắp phần cứng PMS5003
+// 1 = Đọc PMS5003 thật qua UART2 (GPIO 16/17); 0 = chưa lắp PMS5003
 #define USE_REAL_PMS5003        0
+
+// 1 = Đọc Atlas Scientific EZO-CO2 thật qua UART2 (GPIO 16/17); 0 = chưa lắp EZO-CO2
+#define USE_REAL_CO2            1
 
 #if NODE_PROFILE == 1
     #define NODE_ID             "esp32_01"
@@ -65,6 +72,10 @@ static const char *TAG = "ESP32_NODE";
     #define USE_CO2             1
 #endif
 
+#if (USE_PMS5003 && USE_REAL_PMS5003) && (USE_CO2 && USE_REAL_CO2)
+    #error "PMS5003 và EZO-CO2 dùng chung UART_NUM_2 (GPIO 16/17), không thể bật thật cả hai trên cùng 1 ESP!"
+#endif
+
 // ==========================================
 // CẤU HÌNH MQTT BROKER (EMQX) & WI-FI
 // ==========================================
@@ -77,8 +88,8 @@ static const char *TAG = "ESP32_NODE";
 #define MIN_INTERVAL_MS         1000UL
 #define MAX_INTERVAL_MS         3600000UL
 
-#define WIFI_SSID               "Home Cofee"
-#define WIFI_PASS               "hihomies"
+#define WIFI_SSID               "AE37"
+#define WIFI_PASS               "29112006"
 
 #define WIFI_CONNECTED_BIT      BIT0
 #define MQTT_CONNECTED_BIT      BIT1
@@ -95,18 +106,20 @@ static esp_mqtt_client_handle_t s_mqtt_client = NULL;
 // ==========================================
 // CẤU HÌNH PHẦN CỨNG (GPIO)
 // ==========================================
+// I2C cho SHT3x
 #define I2C_MASTER_SDA_IO       21
 #define I2C_MASTER_SCL_IO       22
 #define I2C_MASTER_NUM          I2C_NUM_0
 #define I2C_MASTER_FREQ_HZ      100000
 #define SHT31_SENSOR_ADDR       0x44
 
-#if USE_PMS5003 && USE_REAL_PMS5003
-    #define PMS_UART_NUM        UART_NUM_2
-    #define PMS_RX_PIN          16
-    #define PMS_TX_PIN          17
-    #define PMS_BAUD_RATE       9600
-    #define PMS_BUF_SIZE        1024
+// UART2 cho PMS5003 hoặc EZO-CO2 (9600 baud)
+#if (USE_PMS5003 && USE_REAL_PMS5003) || (USE_CO2 && USE_REAL_CO2)
+    #define SENSOR_UART_NUM     UART_NUM_2
+    #define SENSOR_RX_PIN       16           // Nối chân TX của cảm biến vào GPIO 16 (RX2)
+    #define SENSOR_TX_PIN       17           // Nối chân RX của cảm biến vào GPIO 17 (TX2)
+    #define SENSOR_BAUD_RATE    9600
+    #define SENSOR_UART_BUF     1024
     #ifndef UART_SCLK_DEFAULT
         #define UART_SCLK_DEFAULT UART_SCLK_APB
     #endif
@@ -164,8 +177,76 @@ static void save_interval_to_nvs(uint32_t interval_ms) {
 }
 
 // ==========================================
-// 1. ĐỒNG BỘ THỜI GIAN THỰC SNTP (ISO UTC ...Z)
+// 1. ĐỒNG BỘ THỜI GIAN THỰC SNTP + HTTP FALLBACK (ISO UTC ...Z)
 // ==========================================
+
+static time_t utc_to_epoch(int y, int m, int d, int hh, int mm, int ss) {
+    y -= (m <= 2);
+    const int era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = (unsigned)(y - era * 400);
+    const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    const long days = era * 146097L + (long)doe - 719468L;
+    return (time_t)days * 86400L + hh * 3600L + mm * 60L + ss;
+}
+
+static bool parse_http_date_header(const char *date_str, time_t *epoch_out) {
+    static const char *months[] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
+    char dow[8] = {0}, mon_str[8] = {0};
+    int day = 0, year = 0, hh = 0, mm = 0, ss = 0;
+
+    if (sscanf(date_str, "%7[^,], %d %7s %d %d:%d:%d",
+               dow, &day, mon_str, &year, &hh, &mm, &ss) != 7) {
+        return false;
+    }
+    int month = 0;
+    for (int i = 0; i < 12; i++) {
+        if (strncasecmp(mon_str, months[i], 3) == 0) {
+            month = i + 1;
+            break;
+        }
+    }
+    if (month == 0 || year < 2024) {
+        return false;
+    }
+    *epoch_out = utc_to_epoch(year, month, day, hh, mm, ss);
+    return true;
+}
+
+static esp_err_t http_time_event_handler(esp_http_client_event_t *evt) {
+    if (evt->event_id == HTTP_EVENT_ON_HEADER && evt->header_key && evt->header_value) {
+        if (strcasecmp(evt->header_key, "Date") == 0) {
+            time_t epoch = 0;
+            if (parse_http_date_header(evt->header_value, &epoch)) {
+                struct timeval tv = { .tv_sec = epoch, .tv_usec = 0 };
+                settimeofday(&tv, NULL);
+                ESP_LOGI(TAG, "[TIME] Đồng bộ giờ UTC qua HTTP thành công: %s", evt->header_value);
+            }
+        }
+    }
+    return ESP_OK;
+}
+
+static void sync_time_via_http_fallback(void) {
+    ESP_LOGW(TAG, "[TIME] SNTP chậm/bị chặn UDP 123 -> Thử đồng bộ giờ UTC qua HTTP...");
+    esp_http_client_config_t config = {
+        .url = "http://clients3.google.com/generate_204",
+        .method = HTTP_METHOD_HEAD,
+        .timeout_ms = 4000,
+        .event_handler = http_time_event_handler,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&config);
+    if (client != NULL) {
+        esp_err_t err = esp_http_client_perform(client);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "[TIME] HTTP fallback lỗi: %s", esp_err_to_name(err));
+        }
+        esp_http_client_cleanup(client);
+    }
+}
 
 static void init_sntp_once(void) {
     if (s_sntp_started) {
@@ -174,8 +255,7 @@ static void init_sntp_once(void) {
     s_sntp_started = true;
     ESP_LOGI(TAG, "[SNTP] Đang đồng bộ thời gian thực UTC...");
     esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
-    esp_sntp_setservername(0, "pool.ntp.org");
-    esp_sntp_setservername(1, "time.google.com");
+    esp_sntp_setservername(0, "time.google.com");
     esp_sntp_init();
 }
 
@@ -396,6 +476,9 @@ static void button_monitor_task(void *pvParameters) {
             vTaskDelay(pdMS_TO_TICKS(50));
             if (gpio_get_level(BOOT_BUTTON_GPIO) == 0) {
                 s_manual_disconnect_simulation = !s_manual_disconnect_simulation;
+                if (s_wifi_reconnect_timer != NULL) {
+                    xTimerStop(s_wifi_reconnect_timer, 0);
+                }
                 if (s_manual_disconnect_simulation) {
                     printf("\n>>> [DEMO] NHẤN NÚT BOOT: GIẢ LẬP NGẮT KẾT NỐI WI-FI! <<<\n");
                     esp_wifi_disconnect();
@@ -413,7 +496,7 @@ static void button_monitor_task(void *pvParameters) {
 }
 
 // ==========================================
-// 4. DRIVER SHT3x (I2C & CRC-8) + PMS5003 (TÙY CHỌN) + GIẢ LẬP
+// 4. DRIVER SHT3x (I2C & CRC-8) + PMS5003 + EZO-CO2 (UART2)
 // ==========================================
 
 static uint8_t sht3x_crc8(const uint8_t *data, size_t len) {
@@ -472,28 +555,31 @@ static bool sht3x_read(float *temperature, float *humidity) {
     return true;
 }
 
-#if USE_PMS5003 && USE_REAL_PMS5003
-typedef struct {
-    uint16_t pm2_5_atm;
-    bool is_valid;
-} pms5003_data_t;
-
-static pms5003_data_t g_pms_data = {0, false};
-
-static void pms5003_uart_init(void) {
+#if (USE_PMS5003 && USE_REAL_PMS5003) || (USE_CO2 && USE_REAL_CO2)
+static void sensor_uart2_init(void) {
     uart_config_t uart_config = {
-        .baud_rate = PMS_BAUD_RATE,
+        .baud_rate = SENSOR_BAUD_RATE,
         .data_bits = UART_DATA_8_BITS,
         .parity    = UART_PARITY_DISABLE,
         .stop_bits = UART_STOP_BITS_1,
         .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
         .source_clk = UART_SCLK_DEFAULT,
     };
-    ESP_ERROR_CHECK(uart_param_config(PMS_UART_NUM, &uart_config));
-    ESP_ERROR_CHECK(uart_set_pin(PMS_UART_NUM, PMS_TX_PIN, PMS_RX_PIN,
+    ESP_ERROR_CHECK(uart_param_config(SENSOR_UART_NUM, &uart_config));
+    ESP_ERROR_CHECK(uart_set_pin(SENSOR_UART_NUM, SENSOR_TX_PIN, SENSOR_RX_PIN,
                                  UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
-    ESP_ERROR_CHECK(uart_driver_install(PMS_UART_NUM, PMS_BUF_SIZE, 0, 0, NULL, 0));
+    ESP_ERROR_CHECK(uart_driver_install(SENSOR_UART_NUM, SENSOR_UART_BUF, 0, 0, NULL, 0));
 }
+#endif
+
+#if USE_PMS5003 && USE_REAL_PMS5003
+typedef struct {
+    uint16_t pm2_5_atm;
+    bool is_valid;
+    TickType_t last_update_tick;
+} pms5003_data_t;
+
+static pms5003_data_t g_pms_data = {0, false, 0};
 
 static void pms5003_process_stream(void) {
     static uint8_t buf[32];
@@ -501,7 +587,7 @@ static void pms5003_process_stream(void) {
     static uint8_t count = 0;
     uint8_t byte_in;
 
-    while (uart_read_bytes(PMS_UART_NUM, &byte_in, 1, 0) > 0) {
+    while (uart_read_bytes(SENSOR_UART_NUM, &byte_in, 1, 0) > 0) {
         switch (state) {
             case 0:
                 if (byte_in == 0x42) {
@@ -526,6 +612,7 @@ static void pms5003_process_stream(void) {
                     uint16_t checksum = ((uint16_t)buf[30] << 8) | buf[31];
                     if (sum == checksum) {
                         g_pms_data.pm2_5_atm = ((uint16_t)buf[12] << 8) | buf[13];
+                        g_pms_data.last_update_tick = xTaskGetTickCount();
                         g_pms_data.is_valid  = true;
                     }
                     state = 0;
@@ -534,26 +621,125 @@ static void pms5003_process_stream(void) {
                 break;
         }
     }
+
+    if (g_pms_data.is_valid &&
+        (xTaskGetTickCount() - g_pms_data.last_update_tick) > pdMS_TO_TICKS(15000)) {
+        g_pms_data.is_valid = false;
+    }
 }
 #endif
 
-static void collect_extra_sensors(extra_sensors_t *out) {
+#if USE_CO2 && USE_REAL_CO2
+typedef struct {
+    double co2_ppm;
+    bool is_valid;
+    TickType_t last_update_tick;
+    TickType_t last_poll_tick;
+} ezo_co2_data_t;
+
+static ezo_co2_data_t g_ezo_data = {0.0, false, 0, 0};
+
+static void ezo_co2_init(void) {
+    sensor_uart2_init();
+    vTaskDelay(pdMS_TO_TICKS(100));
+    uart_flush_input(SENSOR_UART_NUM);
+    // Đảm bảo bật continuous mode (1s/lần) và gửi lệnh đọc ngay lần đầu
+    const char *init_cmds = "C,1\rR\r";
+    uart_write_bytes(SENSOR_UART_NUM, init_cmds, strlen(init_cmds));
+    g_ezo_data.last_poll_tick = xTaskGetTickCount();
+    ESP_LOGI(TAG, "[UART2] Đã mở UART2 cho EZO-CO2 (RX=%d <- TX cảm biến, TX=%d -> RX cảm biến)",
+             SENSOR_RX_PIN, SENSOR_TX_PIN);
+}
+
+static void ezo_co2_process_stream(void) {
+    static char line[64];
+    static size_t idx = 0;
+    uint8_t byte_in;
+
+    while (uart_read_bytes(SENSOR_UART_NUM, &byte_in, 1, 0) > 0) {
+        if (byte_in == '\r' || byte_in == '\n') {
+            if (idx > 0) {
+                line[idx] = '\0';
+                idx = 0;
+
+                // Bỏ qua khoảng trắng đầu/cuối và các dòng trạng thái (*OK, *ER, ?...)
+                char *p = line;
+                while (*p && isspace((unsigned char)*p)) p++;
+                size_t len = strlen(p);
+                while (len > 0 && isspace((unsigned char)p[len - 1])) {
+                    p[--len] = '\0';
+                }
+
+                if (len > 0 && p[0] != '*' && p[0] != '?') {
+                    char *endptr = NULL;
+                    double val = strtod(p, &endptr);
+                    if (endptr != p && *endptr == '\0' && val > 0.0 && val <= 50000.0) {
+                        g_ezo_data.co2_ppm = val;
+                        g_ezo_data.last_update_tick = xTaskGetTickCount();
+                        g_ezo_data.is_valid = true;
+                    } else {
+                        ESP_LOGD(TAG, "[EZO-CO2] Phản hồi bỏ qua: '%s'", p);
+                    }
+                }
+            }
+        } else if (idx < sizeof(line) - 1) {
+            line[idx++] = (char)byte_in;
+        } else {
+            idx = 0; // Tránh tràn buffer nếu nhiễu UART
+        }
+    }
+
+    TickType_t now = xTaskGetTickCount();
+    // Nếu quá 3.5s chưa thấy EZO-CO2 tự đẩy dữ liệu (do tắt C,1), chủ động hỏi lệnh R\r
+    if ((!g_ezo_data.is_valid || (now - g_ezo_data.last_update_tick) > pdMS_TO_TICKS(3500)) &&
+        (now - g_ezo_data.last_poll_tick) > pdMS_TO_TICKS(3500)) {
+        uart_write_bytes(SENSOR_UART_NUM, "R\r", 2);
+        g_ezo_data.last_poll_tick = now;
+    }
+
+    // Nếu mất kết nối cảm biến > 15s thì đánh dấu invalid để xuất null đúng chuẩn M0/M1
+    if (g_ezo_data.is_valid && (now - g_ezo_data.last_update_tick) > pdMS_TO_TICKS(15000)) {
+        g_ezo_data.is_valid = false;
+    }
+}
+#endif
+
+static void collect_extra_sensors(extra_sensors_t *out, bool *pm25_is_real, bool *co2_is_real) {
     out->pm25_valid = false;
     out->co2_valid = false;
+    *pm25_is_real = false;
+    *co2_is_real = false;
 
-#if USE_PMS5003 && USE_REAL_PMS5003
+#if USE_PMS5003
+    #if USE_REAL_PMS5003
     if (g_pms_data.is_valid) {
         out->pm25_ug_m3 = (double)g_pms_data.pm2_5_atm;
         out->pm25_valid = true;
+        *pm25_is_real = true;
     }
-#elif ENABLE_MOCK_SENSORS && USE_PMS5003
-    out->pm25_ug_m3 = 18.0 + (double)(esp_random() % 70) / 10.0; // 18.0 - 24.9 ug/m3
-    out->pm25_valid = true;
+    #endif
+    #if ENABLE_MOCK_SENSORS
+    if (!out->pm25_valid) {
+        out->pm25_ug_m3 = 18.0 + (double)(esp_random() % 70) / 10.0; // 18.0 - 24.9 ug/m3
+        out->pm25_valid = true;
+    }
+    #endif
 #endif
 
-#if ENABLE_MOCK_SENSORS && USE_CO2
-    out->co2_ppm = 480.0 + (double)(esp_random() % 140);         // 480 - 619 ppm
-    out->co2_valid = true;
+#if USE_CO2
+    #if USE_REAL_CO2
+    if (g_ezo_data.is_valid) {
+        out->co2_ppm = g_ezo_data.co2_ppm;
+        out->co2_valid = true;
+        *co2_is_real = true;
+    }
+    #endif
+    #if ENABLE_MOCK_SENSORS
+    if (!out->co2_valid) {
+        out->co2_ppm = 480.0 + (double)(esp_random() % 140);         // 480 - 619 ppm
+        out->co2_valid = true;
+    }
+    #endif
 #endif
 }
 
@@ -615,6 +801,9 @@ static void sensor_telemetry_task(void *pvParameters) {
 #if USE_PMS5003 && USE_REAL_PMS5003
         pms5003_process_stream();
 #endif
+#if USE_CO2 && USE_REAL_CO2
+        ezo_co2_process_stream();
+#endif
 
         TickType_t now = xTaskGetTickCount();
         uint32_t interval_ms = g_telemetry_interval_ms;
@@ -626,7 +815,9 @@ static void sensor_telemetry_task(void *pvParameters) {
             bool sht_ok = sht3x_read(&temperature, &humidity);
 
             extra_sensors_t extra;
-            collect_extra_sensors(&extra);
+            bool pm25_is_real = false;
+            bool co2_is_real = false;
+            collect_extra_sensors(&extra, &pm25_is_real, &co2_is_real);
 
             EventBits_t bits = xEventGroupGetBits(s_net_event_group);
             bool wifi_ok = (bits & WIFI_CONNECTED_BIT) != 0;
@@ -635,6 +826,10 @@ static void sensor_telemetry_task(void *pvParameters) {
             char utc_ts[32] = {0};
             time_t epoch_sec = 0;
             bool time_ok = get_iso8601_utc_timestamp(utc_ts, sizeof(utc_ts), &epoch_sec);
+            if (wifi_ok && !time_ok) {
+                sync_time_via_http_fallback();
+                time_ok = get_iso8601_utc_timestamp(utc_ts, sizeof(utc_ts), &epoch_sec);
+            }
 
             printf("\n==================================================\n");
             printf("  CE201 - NODE %s (PROFILE %d, %lums) -> EMQX\n",
@@ -646,18 +841,29 @@ static void sensor_telemetry_task(void *pvParameters) {
                 printf("[SHT3x]   [CẢNH BÁO] Không đọc được cảm biến SHT3x!\n");
             }
 
-#if USE_PMS5003 && USE_REAL_PMS5003
-            if (extra.pm25_valid) printf("[PMS5003] PM2.5 = %.1f ug/m3 (thật)\n", extra.pm25_ug_m3);
-            else                  printf("[PMS5003] Đang chờ dữ liệu thật...\n");
-#elif ENABLE_MOCK_SENSORS
-            printf("[TEST]    Đang GIẢ LẬP dữ liệu cảm biến chưa lắp để test luồng:\n");
-            if (extra.pm25_valid) printf("          PM2.5 = %.1f ug/m3\n", extra.pm25_ug_m3);
-            if (extra.co2_valid)  printf("          CO2   = %.0f ppm\n", extra.co2_ppm);
-#else
-            printf("[EXTRA]   Chưa lắp PMS5003/CO2 (giá trị gửi = null)\n");
+#if USE_PMS5003
+            if (extra.pm25_valid) {
+                printf("[%s] PM2.5 = %.1f ug/m3 (%s)\n",
+                       pm25_is_real ? "PMS5003" : "MOCK   ",
+                       extra.pm25_ug_m3,
+                       pm25_is_real ? "thật" : "giả lập");
+            } else {
+                printf("[PMS5003] Chưa lắp phần cứng (pm25_ug_m3 = null)\n");
+            }
 #endif
 
-            printf("[NET]     Wi-Fi: %s | MQTT EMQX: %s | SNTP: %s\n",
+#if USE_CO2
+            if (extra.co2_valid) {
+                printf("[%s] CO2   = %.0f ppm (%s)\n",
+                       co2_is_real ? "EZO-CO2" : "MOCK   ",
+                       extra.co2_ppm,
+                       co2_is_real ? "thật" : "giả lập");
+            } else {
+                printf("[EZO-CO2] Chưa lắp phần cứng (co2_ppm = null)\n");
+            }
+#endif
+
+            printf("[NET]     Wi-Fi: %s | MQTT EMQX: %s | UTC: %s\n",
                    wifi_ok ? "OK" : "OFFLINE",
                    mqtt_ok ? "OK" : "OFFLINE",
                    time_ok ? utc_ts : "Đang đồng bộ...");
@@ -712,8 +918,10 @@ void app_main(void) {
     ESP_LOGI(TAG, "[I2C] Đã mở cổng I2C cho SHT3x (GPIO 21, 22)");
 
 #if USE_PMS5003 && USE_REAL_PMS5003
-    pms5003_uart_init();
-    ESP_LOGI(TAG, "[UART2] Đã mở UART2 cho PMS5003 (RX=%d, TX=%d)", PMS_RX_PIN, PMS_TX_PIN);
+    sensor_uart2_init();
+    ESP_LOGI(TAG, "[UART2] Đã mở UART2 cho PMS5003 (RX=%d, TX=%d)", SENSOR_RX_PIN, SENSOR_TX_PIN);
+#elif USE_CO2 && USE_REAL_CO2
+    ezo_co2_init();
 #endif
 
     mqtt_app_init();
