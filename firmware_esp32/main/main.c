@@ -17,6 +17,7 @@
 #include <sys/time.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/timers.h"
 #include "freertos/event_groups.h"
 #include "driver/i2c.h"
 #include "driver/uart.h"
@@ -36,7 +37,7 @@
 static const char *TAG = "ESP32_NODE";
 
 // ==========================================
-// CẤU HÌNH CHẾ ĐỘ NODE & GIẢ LẬP CẢM BIẾN TEST
+// CẤU HÌNH CHẾ ĐỘ NODE & CẢM BIẾN
 // ==========================================
 // 1 = Node 1 ("esp32_01": SHT30 + PMS5003)
 // 2 = Node 2 ("esp32_02": SHT30 + CO2)
@@ -46,6 +47,9 @@ static const char *TAG = "ESP32_NODE";
 // 1 = Bật giả lập giá trị cho cảm biến chưa gắn phần cứng để test gửi sang EMQX/Gateway
 // 0 = Cảm biến chưa có phần cứng sẽ gửi null đúng chuẩn báo cáo
 #define ENABLE_MOCK_SENSORS     1
+
+// 1 = Đọc PMS5003 thật qua UART2 (GPIO 16/17); 0 = chưa lắp phần cứng PMS5003
+#define USE_REAL_PMS5003        0
 
 #if NODE_PROFILE == 1
     #define NODE_ID             "esp32_01"
@@ -67,8 +71,11 @@ static const char *TAG = "ESP32_NODE";
 #define SCHEMA_VERSION          1
 #define MQTT_BROKER_URI         "mqtt://broker.emqx.io:1883"
 #define MQTT_TOPIC_TELEMETRY    "UIT_N06/IoT/Linux/ESP/Gateway"
-#define MQTT_QOS                0
-#define TELEMETRY_INTERVAL_MS   5000UL       // Chu kỳ gửi 5 giây/lần
+#define MQTT_TOPIC_CONFIG       "UIT_N06/IoT/Linux/ESP/Config"
+#define MQTT_QOS                1            // QoS 1 (PUBACK) đảm bảo tỉ lệ nhận >= 99% cho M4
+#define DEFAULT_INTERVAL_MS     5000UL       // Chu kỳ gửi mặc định 5 giây/lần (đổi được qua NVS/MQTT)
+#define MIN_INTERVAL_MS         1000UL
+#define MAX_INTERVAL_MS         3600000UL
 
 #define WIFI_SSID               "Home Cofee"
 #define WIFI_PASS               "hihomies"
@@ -76,8 +83,9 @@ static const char *TAG = "ESP32_NODE";
 #define WIFI_CONNECTED_BIT      BIT0
 #define MQTT_CONNECTED_BIT      BIT1
 static EventGroupHandle_t s_net_event_group;
+static TimerHandle_t s_wifi_reconnect_timer = NULL;
 static int s_retry_count = 0;
-static bool s_manual_disconnect_simulation = false;
+static volatile bool s_manual_disconnect_simulation = false;
 static bool s_sntp_started = false;
 static bool s_mqtt_started = false;
 static esp_mqtt_client_handle_t s_mqtt_client = NULL;
@@ -93,6 +101,17 @@ static esp_mqtt_client_handle_t s_mqtt_client = NULL;
 #define I2C_MASTER_FREQ_HZ      100000
 #define SHT31_SENSOR_ADDR       0x44
 
+#if USE_PMS5003 && USE_REAL_PMS5003
+    #define PMS_UART_NUM        UART_NUM_2
+    #define PMS_RX_PIN          16
+    #define PMS_TX_PIN          17
+    #define PMS_BAUD_RATE       9600
+    #define PMS_BUF_SIZE        1024
+    #ifndef UART_SCLK_DEFAULT
+        #define UART_SCLK_DEFAULT UART_SCLK_APB
+    #endif
+#endif
+
 typedef struct {
     double pm25_ug_m3;
     bool pm25_valid;
@@ -101,12 +120,13 @@ typedef struct {
 } extra_sensors_t;
 
 static uint32_t g_sequence_num = 1;
+static volatile uint32_t g_telemetry_interval_ms = DEFAULT_INTERVAL_MS;
 
 // ==========================================
-// 0. LƯU TRỮ SEQUENCE VÀO NVS (TRÁNH TRÙNG MESSAGE_ID)
+// 0. LƯU TRỮ SEQUENCE & CẤU HÌNH CHU KỲ VÀO NVS
 // ==========================================
 
-static void load_sequence_from_nvs(void) {
+static void load_config_from_nvs(void) {
     nvs_handle_t handle;
     esp_err_t err = nvs_open("telemetry", NVS_READWRITE, &handle);
     if (err == ESP_OK) {
@@ -114,15 +134,30 @@ static void load_sequence_from_nvs(void) {
         if (nvs_get_u32(handle, "seq_num", &saved_seq) == ESP_OK) {
             g_sequence_num = saved_seq + 1;
         }
+        uint32_t saved_iv = 0;
+        if (nvs_get_u32(handle, "interval_ms", &saved_iv) == ESP_OK &&
+            saved_iv >= MIN_INTERVAL_MS && saved_iv <= MAX_INTERVAL_MS) {
+            g_telemetry_interval_ms = saved_iv;
+        }
         nvs_close(handle);
     }
-    ESP_LOGI(TAG, "[NVS] Khởi tạo message sequence bắt đầu từ: %lu", (unsigned long)g_sequence_num);
+    ESP_LOGI(TAG, "[NVS] seq_num=%lu, interval_ms=%lu",
+             (unsigned long)g_sequence_num, (unsigned long)g_telemetry_interval_ms);
 }
 
 static void save_sequence_to_nvs(uint32_t seq) {
     nvs_handle_t handle;
     if (nvs_open("telemetry", NVS_READWRITE, &handle) == ESP_OK) {
         nvs_set_u32(handle, "seq_num", seq);
+        nvs_commit(handle);
+        nvs_close(handle);
+    }
+}
+
+static void save_interval_to_nvs(uint32_t interval_ms) {
+    nvs_handle_t handle;
+    if (nvs_open("telemetry", NVS_READWRITE, &handle) == ESP_OK) {
+        nvs_set_u32(handle, "interval_ms", interval_ms);
         nvs_commit(handle);
         nvs_close(handle);
     }
@@ -144,11 +179,14 @@ static void init_sntp_once(void) {
     esp_sntp_init();
 }
 
-static bool get_iso8601_utc_timestamp(char *buffer, size_t max_len) {
+static bool get_iso8601_utc_timestamp(char *buffer, size_t max_len, time_t *out_epoch) {
     time_t now = 0;
     time(&now);
     if (now < 1700000000) {
         return false;
+    }
+    if (out_epoch) {
+        *out_epoch = now;
     }
     struct tm timeinfo;
     gmtime_r(&now, &timeinfo);
@@ -157,25 +195,76 @@ static bool get_iso8601_utc_timestamp(char *buffer, size_t max_len) {
 }
 
 // ==========================================
-// 2. TẦNG MQTT CLIENT (EMQX AUTO-RECONNECT)
+// 2. TẦNG MQTT CLIENT (EMQX AUTO-RECONNECT + CẤU HÌNH ĐỘNG)
 // ==========================================
+
+static void handle_mqtt_config_message(const char *data, int data_len) {
+    if (!data || data_len <= 0 || data_len >= 256) {
+        return;
+    }
+    char buf[256];
+    memcpy(buf, data, (size_t)data_len);
+    buf[data_len] = '\0';
+
+    cJSON *root = cJSON_Parse(buf);
+    if (!root) {
+        ESP_LOGW(TAG, "[CONFIG] JSON cấu hình không hợp lệ: %s", buf);
+        return;
+    }
+
+    cJSON *target = cJSON_GetObjectItem(root, "node_id");
+    if (target && cJSON_IsString(target) && strcmp(target->valuestring, NODE_ID) != 0) {
+        cJSON_Delete(root);
+        return; // Gói cấu hình dành cho node khác
+    }
+
+    uint32_t new_iv = 0;
+    cJSON *iv_ms = cJSON_GetObjectItem(root, "interval_ms");
+    cJSON *iv_s  = cJSON_GetObjectItem(root, "interval_sec");
+    if (iv_ms && cJSON_IsNumber(iv_ms)) {
+        new_iv = (uint32_t)iv_ms->valuedouble;
+    } else if (iv_s && cJSON_IsNumber(iv_s)) {
+        new_iv = (uint32_t)(iv_s->valuedouble * 1000.0);
+    }
+
+    if (new_iv >= MIN_INTERVAL_MS && new_iv <= MAX_INTERVAL_MS) {
+        g_telemetry_interval_ms = new_iv;
+        save_interval_to_nvs(new_iv);
+        ESP_LOGI(TAG, "[CONFIG] Đã cập nhật chu kỳ gửi mới: %lu ms", (unsigned long)new_iv);
+    } else {
+        ESP_LOGW(TAG, "[CONFIG] interval ngoài khoảng cho phép (%lu..%lu ms)",
+                 (unsigned long)MIN_INTERVAL_MS, (unsigned long)MAX_INTERVAL_MS);
+    }
+    cJSON_Delete(root);
+}
 
 static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
                                int32_t event_id, void *event_data) {
+    (void)handler_args;
+    (void)base;
     esp_mqtt_event_handle_t event = (esp_mqtt_event_handle_t)event_data;
     switch ((esp_mqtt_event_id_t)event_id) {
         case MQTT_EVENT_CONNECTED:
-            ESP_LOGI(TAG, "[MQTT] ✅ ĐÃ KẾT NỐI EMQX BROKER (%s)!", MQTT_BROKER_URI);
+            ESP_LOGI(TAG, "[MQTT] ĐÃ KẾT NỐI EMQX BROKER (%s)!", MQTT_BROKER_URI);
             xEventGroupSetBits(s_net_event_group, MQTT_CONNECTED_BIT);
+            esp_mqtt_client_subscribe(s_mqtt_client, MQTT_TOPIC_CONFIG, 1);
+            ESP_LOGI(TAG, "[MQTT] Đã subscribe topic cấu hình: %s", MQTT_TOPIC_CONFIG);
             break;
 
         case MQTT_EVENT_DISCONNECTED:
-            ESP_LOGW(TAG, "[MQTT] ⚠️ MẤT KẾT NỐI EMQX BROKER! (Tự động kết nối lại...)");
+            ESP_LOGW(TAG, "[MQTT] MẤT KẾT NỐI EMQX BROKER! (Tự động kết nối lại...)");
             xEventGroupClearBits(s_net_event_group, MQTT_CONNECTED_BIT);
             break;
 
         case MQTT_EVENT_PUBLISHED:
-            ESP_LOGI(TAG, "[MQTT] 📤 Broker đã xác nhận nhận gói tin (msg_id=%d)", event->msg_id);
+            ESP_LOGI(TAG, "[MQTT] Broker đã xác nhận PUBACK (msg_id=%d)", event->msg_id);
+            break;
+
+        case MQTT_EVENT_DATA:
+            if (event->topic && event->topic_len == (int)strlen(MQTT_TOPIC_CONFIG) &&
+                strncmp(event->topic, MQTT_TOPIC_CONFIG, (size_t)event->topic_len) == 0) {
+                handle_mqtt_config_message(event->data, event->data_len);
+            }
             break;
 
         case MQTT_EVENT_ERROR:
@@ -200,6 +289,8 @@ static void mqtt_app_init(void) {
         .credentials.client_id = client_id,
         .session.keepalive = 30,
         .network.reconnect_timeout_ms = 5000,
+        .buffer.size = 1024,
+        .buffer.out_size = 1024,
     };
 
     s_mqtt_client = esp_mqtt_client_init(&mqtt_cfg);
@@ -209,11 +300,19 @@ static void mqtt_app_init(void) {
 }
 
 // ==========================================
-// 3. TẦNG WI-FI VÀ CƠ CHẾ AUTO-RECONNECT
+// 3. TẦNG WI-FI VÀ CƠ CHẾ AUTO-RECONNECT (NON-BLOCKING)
 // ==========================================
+
+static void wifi_reconnect_timer_cb(TimerHandle_t xTimer) {
+    (void)xTimer;
+    if (!s_manual_disconnect_simulation) {
+        esp_wifi_connect();
+    }
+}
 
 static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                                int32_t event_id, void *event_data) {
+    (void)arg;
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
         ESP_LOGI(TAG, "[WiFi] Đang bắt đầu kết nối tới AP '%s'...", WIFI_SSID);
         esp_wifi_connect();
@@ -222,20 +321,14 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         xEventGroupClearBits(s_net_event_group, WIFI_CONNECTED_BIT | MQTT_CONNECTED_BIT);
         s_retry_count++;
-        ESP_LOGW(TAG, "--------------------------------------------------------");
-        ESP_LOGW(TAG, "[WiFi] ⚠️ MẤT KẾT NỐI WI-FI! (STA_DISCONNECTED)");
-        ESP_LOGW(TAG, "[WiFi] 🔄 Tự động thử kết nối lại ngầm (Lần thử: %d)...", s_retry_count);
-        ESP_LOGW(TAG, "--------------------------------------------------------");
+        ESP_LOGW(TAG, "[WiFi] MẤT KẾT NỐI WI-FI! Hẹn thử lại sau 2s (Lần thử: %d)...", s_retry_count);
 
-        if (!s_manual_disconnect_simulation) {
-            vTaskDelay(pdMS_TO_TICKS(2000));
-            esp_wifi_connect();
+        if (!s_manual_disconnect_simulation && s_wifi_reconnect_timer != NULL) {
+            xTimerStart(s_wifi_reconnect_timer, 0);
         }
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
-        ESP_LOGI(TAG, "========================================================");
-        ESP_LOGI(TAG, "[WiFi] ✅ ĐÃ KẾT NỐI THÀNH CÔNG! IP: " IPSTR, IP2STR(&event->ip_info.ip));
-        ESP_LOGI(TAG, "========================================================");
+        ESP_LOGI(TAG, "[WiFi] ĐÃ KẾT NỐI THÀNH CÔNG! IP: " IPSTR, IP2STR(&event->ip_info.ip));
         s_retry_count = 0;
         xEventGroupSetBits(s_net_event_group, WIFI_CONNECTED_BIT);
 
@@ -252,6 +345,9 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
 }
 
 static void wifi_init_sta(void) {
+    s_wifi_reconnect_timer = xTimerCreate("wifi_reconn", pdMS_TO_TICKS(2000),
+                                          pdFALSE, NULL, wifi_reconnect_timer_cb);
+
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     esp_netif_create_default_wifi_sta();
@@ -285,6 +381,7 @@ static void wifi_init_sta(void) {
 }
 
 static void button_monitor_task(void *pvParameters) {
+    (void)pvParameters;
     gpio_config_t io_conf = {
         .pin_bit_mask = (1ULL << BOOT_BUTTON_GPIO),
         .mode = GPIO_MODE_INPUT,
@@ -316,7 +413,7 @@ static void button_monitor_task(void *pvParameters) {
 }
 
 // ==========================================
-// 4. DRIVER SHT3x (I2C & CRC-8) + GIẢ LẬP TEST
+// 4. DRIVER SHT3x (I2C & CRC-8) + PMS5003 (TÙY CHỌN) + GIẢ LẬP
 // ==========================================
 
 static uint8_t sht3x_crc8(const uint8_t *data, size_t len) {
@@ -358,7 +455,7 @@ static bool sht3x_read(float *temperature, float *humidity) {
 
     uint8_t raw[6];
     ret = i2c_master_read_from_device(I2C_MASTER_NUM, SHT31_SENSOR_ADDR,
-                                     raw, sizeof(raw), pdMS_TO_TICKS(50));
+                                      raw, sizeof(raw), pdMS_TO_TICKS(50));
     if (ret != ESP_OK) return false;
 
     if (sht3x_crc8(&raw[0], 2) != raw[2] || sht3x_crc8(&raw[3], 2) != raw[5]) {
@@ -375,35 +472,106 @@ static bool sht3x_read(float *temperature, float *humidity) {
     return true;
 }
 
+#if USE_PMS5003 && USE_REAL_PMS5003
+typedef struct {
+    uint16_t pm2_5_atm;
+    bool is_valid;
+} pms5003_data_t;
+
+static pms5003_data_t g_pms_data = {0, false};
+
+static void pms5003_uart_init(void) {
+    uart_config_t uart_config = {
+        .baud_rate = PMS_BAUD_RATE,
+        .data_bits = UART_DATA_8_BITS,
+        .parity    = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+    ESP_ERROR_CHECK(uart_param_config(PMS_UART_NUM, &uart_config));
+    ESP_ERROR_CHECK(uart_set_pin(PMS_UART_NUM, PMS_TX_PIN, PMS_RX_PIN,
+                                 UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+    ESP_ERROR_CHECK(uart_driver_install(PMS_UART_NUM, PMS_BUF_SIZE, 0, 0, NULL, 0));
+}
+
+static void pms5003_process_stream(void) {
+    static uint8_t buf[32];
+    static uint8_t state = 0;
+    static uint8_t count = 0;
+    uint8_t byte_in;
+
+    while (uart_read_bytes(PMS_UART_NUM, &byte_in, 1, 0) > 0) {
+        switch (state) {
+            case 0:
+                if (byte_in == 0x42) {
+                    buf[0] = byte_in;
+                    state = 1;
+                }
+                break;
+            case 1:
+                if (byte_in == 0x4D) {
+                    buf[1] = byte_in;
+                    count = 2;
+                    state = 2;
+                } else {
+                    state = 0;
+                }
+                break;
+            case 2:
+                buf[count++] = byte_in;
+                if (count >= 32) {
+                    uint16_t sum = 0;
+                    for (int i = 0; i < 30; i++) sum += buf[i];
+                    uint16_t checksum = ((uint16_t)buf[30] << 8) | buf[31];
+                    if (sum == checksum) {
+                        g_pms_data.pm2_5_atm = ((uint16_t)buf[12] << 8) | buf[13];
+                        g_pms_data.is_valid  = true;
+                    }
+                    state = 0;
+                    count = 0;
+                }
+                break;
+        }
+    }
+}
+#endif
+
 static void collect_extra_sensors(extra_sensors_t *out) {
     out->pm25_valid = false;
     out->co2_valid = false;
 
-#if ENABLE_MOCK_SENSORS
-    // Giá trị giả lập nằm trong ngưỡng vật lý của validator.py (PM2.5: 0..1000, CO2: 300..10000)
-    #if USE_PMS5003
-        out->pm25_ug_m3 = 18.0 + (double)(esp_random() % 70) / 10.0; // 18.0 - 24.9 ug/m3
+#if USE_PMS5003 && USE_REAL_PMS5003
+    if (g_pms_data.is_valid) {
+        out->pm25_ug_m3 = (double)g_pms_data.pm2_5_atm;
         out->pm25_valid = true;
-    #endif
-    #if USE_CO2
-        out->co2_ppm = 480.0 + (double)(esp_random() % 140);         // 480 - 619 ppm
-        out->co2_valid = true;
-    #endif
+    }
+#elif ENABLE_MOCK_SENSORS && USE_PMS5003
+    out->pm25_ug_m3 = 18.0 + (double)(esp_random() % 70) / 10.0; // 18.0 - 24.9 ug/m3
+    out->pm25_valid = true;
+#endif
+
+#if ENABLE_MOCK_SENSORS && USE_CO2
+    out->co2_ppm = 480.0 + (double)(esp_random() % 140);         // 480 - 619 ppm
+    out->co2_valid = true;
 #endif
 }
 
 // ==========================================
-// 5. ĐÓNG GÓI BẢN TIN JSON CHUẨN M2/M3
+// 5. ĐÓNG GÓI BẢN TIN JSON CHUẨN M0/M1
 // ==========================================
 
 static char* build_telemetry_json(float temp, float humi, bool sht_ok,
-                                  const extra_sensors_t *extra, const char *utc_ts, uint32_t seq) {
+                                  const extra_sensors_t *extra,
+                                  const char *utc_ts, time_t epoch_sec, uint32_t seq) {
     cJSON *root = cJSON_CreateObject();
     cJSON_AddNumberToObject(root, "schema_version", SCHEMA_VERSION);
     cJSON_AddStringToObject(root, "node_id", NODE_ID);
 
-    char msg_id[32];
-    snprintf(msg_id, sizeof(msg_id), "%s-%06lu", NODE_ID, (unsigned long)seq);
+    // Gắn cả epoch UTC + seq để không bao giờ trùng message_id kể cả khi xóa NVS/nạp lại
+    char msg_id[48];
+    snprintf(msg_id, sizeof(msg_id), "%s-%lld-%06lu",
+             NODE_ID, (long long)epoch_sec, (unsigned long)seq);
     cJSON_AddStringToObject(root, "message_id", msg_id);
     cJSON_AddStringToObject(root, "timestamp", utc_ts);
 
@@ -440,11 +608,17 @@ static char* build_telemetry_json(float temp, float humi, bool sht_ok,
 // ==========================================
 
 static void sensor_telemetry_task(void *pvParameters) {
+    (void)pvParameters;
     TickType_t last_cycle = xTaskGetTickCount();
 
     while (1) {
+#if USE_PMS5003 && USE_REAL_PMS5003
+        pms5003_process_stream();
+#endif
+
         TickType_t now = xTaskGetTickCount();
-        if ((now - last_cycle) >= pdMS_TO_TICKS(TELEMETRY_INTERVAL_MS)) {
+        uint32_t interval_ms = g_telemetry_interval_ms;
+        if ((now - last_cycle) >= pdMS_TO_TICKS(interval_ms)) {
             last_cycle = now;
 
             float temperature = 0.0f;
@@ -459,10 +633,12 @@ static void sensor_telemetry_task(void *pvParameters) {
             bool mqtt_ok = (bits & MQTT_CONNECTED_BIT) != 0;
 
             char utc_ts[32] = {0};
-            bool time_ok = get_iso8601_utc_timestamp(utc_ts, sizeof(utc_ts));
+            time_t epoch_sec = 0;
+            bool time_ok = get_iso8601_utc_timestamp(utc_ts, sizeof(utc_ts), &epoch_sec);
 
             printf("\n==================================================\n");
-            printf("  CE201 - NODE %s (PROFILE %d) -> EMQX\n", NODE_ID, NODE_PROFILE);
+            printf("  CE201 - NODE %s (PROFILE %d, %lums) -> EMQX\n",
+                   NODE_ID, NODE_PROFILE, (unsigned long)interval_ms);
             printf("==================================================\n");
             if (sht_ok) {
                 printf("[SHT3x]   Nhiệt độ : %.2f °C | Độ ẩm : %.2f %%\n", temperature, humidity);
@@ -470,7 +646,10 @@ static void sensor_telemetry_task(void *pvParameters) {
                 printf("[SHT3x]   [CẢNH BÁO] Không đọc được cảm biến SHT3x!\n");
             }
 
-#if ENABLE_MOCK_SENSORS
+#if USE_PMS5003 && USE_REAL_PMS5003
+            if (extra.pm25_valid) printf("[PMS5003] PM2.5 = %.1f ug/m3 (thật)\n", extra.pm25_ug_m3);
+            else                  printf("[PMS5003] Đang chờ dữ liệu thật...\n");
+#elif ENABLE_MOCK_SENSORS
             printf("[TEST]    Đang GIẢ LẬP dữ liệu cảm biến chưa lắp để test luồng:\n");
             if (extra.pm25_valid) printf("          PM2.5 = %.1f ug/m3\n", extra.pm25_ug_m3);
             if (extra.co2_valid)  printf("          CO2   = %.0f ppm\n", extra.co2_ppm);
@@ -484,17 +663,18 @@ static void sensor_telemetry_task(void *pvParameters) {
                    time_ok ? utc_ts : "Đang đồng bộ...");
 
             if (wifi_ok && mqtt_ok && time_ok) {
-                uint32_t current_seq = g_sequence_num++;
+                uint32_t current_seq = g_sequence_num;
                 char *json_payload = build_telemetry_json(temperature, humidity, sht_ok,
-                                                          &extra, utc_ts, current_seq);
+                                                          &extra, utc_ts, epoch_sec, current_seq);
                 if (json_payload != NULL) {
                     printf("[JSON]    %s\n", json_payload);
                     int pub_id = esp_mqtt_client_publish(s_mqtt_client, MQTT_TOPIC_TELEMETRY,
                                                          json_payload, 0, MQTT_QOS, 0);
                     if (pub_id >= 0) {
+                        g_sequence_num++;
                         save_sequence_to_nvs(current_seq);
-                        printf("[MQTT]    -> Đã gửi (QoS %d) lên '%s'\n",
-                               MQTT_QOS, MQTT_TOPIC_TELEMETRY);
+                        printf("[MQTT]    -> Đã gửi (QoS %d, msg_id=%d) lên '%s'\n",
+                               MQTT_QOS, pub_id, MQTT_TOPIC_TELEMETRY);
                     } else {
                         ESP_LOGW(TAG, "[MQTT] Gửi bản tin thất bại!");
                     }
@@ -524,16 +704,21 @@ void app_main(void) {
         ret = nvs_flash_init();
     }
     ESP_ERROR_CHECK(ret);
-    load_sequence_from_nvs();
+    load_config_from_nvs();
 
     s_net_event_group = xEventGroupCreate();
 
     ESP_ERROR_CHECK(i2c_master_init());
     ESP_LOGI(TAG, "[I2C] Đã mở cổng I2C cho SHT3x (GPIO 21, 22)");
 
+#if USE_PMS5003 && USE_REAL_PMS5003
+    pms5003_uart_init();
+    ESP_LOGI(TAG, "[UART2] Đã mở UART2 cho PMS5003 (RX=%d, TX=%d)", PMS_RX_PIN, PMS_TX_PIN);
+#endif
+
     mqtt_app_init();
     wifi_init_sta();
 
     xTaskCreate(button_monitor_task, "button_task", 2048, NULL, 4, NULL);
-    xTaskCreate(sensor_telemetry_task, "telemetry_task", 4096, NULL, 5, NULL);
+    xTaskCreate(sensor_telemetry_task, "telemetry_task", 6144, NULL, 5, NULL);
 }
