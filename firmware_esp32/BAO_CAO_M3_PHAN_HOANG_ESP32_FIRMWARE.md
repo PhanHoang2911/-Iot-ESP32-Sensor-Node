@@ -9,19 +9,19 @@
 
 ## 1. MỤC TIÊU TRIỂN KHAI PHẦN FIRMWARE ESP32 TẠI MỐC M3
 
-Trong giai đoạn Mốc M3, phần Firmware Node ESP32 tập trung hoàn thiện hạ tầng chạy thực tế trên phần cứng thật với các mục tiêu trọng tâm:
-- Chuyển đổi toàn bộ mã nguồn từ khung thử nghiệm sang cấu trúc chuẩn **ESP-IDF v5.5** thuần C kết hợp hệ điều hành thời gian thực **FreeRTOS**.
-- Hoàn thiện module đọc cảm biến nhiệt độ – độ ẩm **SHT3x** qua giao tiếp I²C phần cứng có kiểm tra toàn vẹn **CRC-8**.
-- Đóng gói bản tin JSON chuẩn hóa bằng thư viện `cJSON` theo đúng Schema đã thống nhất với phần Gateway Linux (M0/M1), xử lý các cảm biến chưa lắp đặt bằng giá trị `null`.
-- Hiện thực và kiểm thử thành công cơ chế **tự kết nối lại Wi-Fi (Auto-Reconnect)** không chặn, kết hợp giả lập sự cố ngắt/phục hồi mạng bằng nút nhấn phần cứng trên kit ESP32.
-- Biên dịch, xử lý lỗi giao tiếp nạp Flash và triển khai thành công firmware dùng chung cho **02 board ESP32** thật.
+Tại Mốc M3, phần Firmware Node ESP32 tập trung hoàn thiện tích hợp thực tế trên phần cứng thật và truyền thông End-to-End tới hệ thống Gateway của nhóm:
+- Chuyển đổi hoàn chỉnh mã nguồn sang cấu trúc chuẩn **ESP-IDF v5.5** thuần C kết hợp hệ điều hành thời gian thực **FreeRTOS**.
+- Hoàn thiện đọc cảm biến nhiệt độ – độ ẩm **SHT30** qua giao tiếp I²C phần cứng có kiểm tra toàn vẹn **CRC-8**.
+- Tích hợp **MQTT Client (`esp-mqtt`)** kết nối Broker EMQX công cộng (`broker.emqx.io:1883`), publish bản tin JSON chuẩn M2/M3 lên topic **`UIT_N06/IoT/Linux/ESP/Gateway`** (QoS 0).
+- Giải quyết triệt để vấn đề đồng bộ giờ thực **UTC (`...Z`)** bằng cơ chế **SNTP + HTTP `Date` header fallback** qua TCP cổng 80 và lưu bền vững `message_id` vào **NVS Flash** tránh lọc trùng.
+- Hiện thực cơ chế **tự kết nối lại (Auto-Reconnect)** cho cả Wi-Fi lẫn MQTT không chặn CPU, hỗ trợ **1 mã nguồn dùng chung cho 2 cấu hình Node (`NODE_PROFILE`)** và chế độ giả lập kiểm thử luồng (`ENABLE_MOCK_SENSORS`).
 
 ---
 
 ## 2. THIẾT KẾ VÀ HIỆN THỰC CÁC MODULE FIRMWARE
 
 ### 2.1. Tổ chức cấu trúc dự án chuẩn ESP-IDF v5.5
-Dự án được tổ chức theo cấu trúc component chuẩn của **ESP-IDF v5.5** để biên dịch bằng công cụ `idf.py`:
+Dự án được tổ chức theo cấu trúc component chuẩn của **ESP-IDF v5.5** biên dịch trực tiếp bằng công cụ `idf.py`:
 
 ```text
 firmware_esp32/
@@ -29,100 +29,80 @@ firmware_esp32/
 ├── sdkconfig                # Cấu hình hệ thống ESP-IDF v5.5 cho chip esp32
 ├── main/
 │   ├── CMakeLists.txt       # Khai báo component main và các thư viện phụ thuộc
-│   └── main.c               # Firmware chính (FreeRTOS tasks, Wi-Fi, SHT3x, cJSON)
+│   └── main.c               # Firmware chính (Wi-Fi, MQTT EMQX, HTTP/SNTP time, NVS, SHT30, cJSON)
 └── src/
     ├── CMakeLists.txt
     └── main.c               # Mã nguồn thử nghiệm cảm biến (chứa sẵn parser UART2 cho PMS5003)
 ```
 
-Trong [`main/CMakeLists.txt`](file:///home/phan-hoang/do_an_1/firmware_esp32/main/CMakeLists.txt), component `main` được khai báo đầy đủ các thành phần lõi của ESP-IDF: `esp_wifi`, `nvs_flash`, `esp_event`, `esp_netif`, `driver` và `json`.
+Trong [`main/CMakeLists.txt`](file:///home/phan-hoang/do_an_1/firmware_esp32/main/CMakeLists.txt), component `main` khai báo đầy đủ các thư viện: `esp_wifi`, `nvs_flash`, `esp_event`, `esp_netif`, `driver`, `json`, `mqtt`, `lwip`, `esp_hw_support` và `esp_http_client`.
 
-### 2.2. Module đọc cảm biến SHT3x (I²C) và chuẩn bị giao tiếp PMS5003 (UART)
-- **Cảm biến nhiệt độ – độ ẩm SHT3x (`driver/i2c.h`)**:
-  - Sử dụng bộ điều khiển `I2C_NUM_0` ở chế độ Master, chân **SDA → GPIO 21**, **SCL → GPIO 22** (bật điện trở kéo lên nội `GPIO_PULLUP_ENABLE`), tốc độ xung nhịp `100 kHz`, địa chỉ thiết bị `0x44`.
-  - Hàm `sht3x_read()` gửi lệnh đo Single-shot độ lặp lại cao (`0x2400`), chờ `20 ms` (`vTaskDelay`), đọc về 6 bytes dữ liệu thô gồm `[Temp_MSB, Temp_LSB, Temp_CRC, Humi_MSB, Humi_LSB, Humi_CRC]`.
-  - **Kiểm tra CRC-8 (`sht3x_crc8`)**: Kiểm tra độc lập 2 byte nhiệt độ và 2 byte độ ẩm theo đa thức sinh `0x31` (giá trị khởi tạo `0xFF`). Nếu sai CRC, mẫu dữ liệu bị loại bỏ ngay để không đưa giá trị nhiễu vào bản tin.
-  - **Công thức quy đổi vật lý**:
+### 2.2. Hỗ trợ đa Node dùng chung 1 mã nguồn (`NODE_PROFILE`) & Chế độ kiểm thử
+Firmware trong [`main/main.c`](file:///home/phan-hoang/do_an_1/firmware_esp32/main/main.c) hỗ trợ linh hoạt thông qua macro cấu hình đầu file:
+- `NODE_PROFILE = 1`: Cấu hình Node 1 (`esp32_01` – SHT30 + PMS5003, `co2_ppm = null`).
+- `NODE_PROFILE = 2`: Cấu hình Node 2 (`esp32_02` – SHT30 + CO₂, `pm25_ug_m3 = null`).
+- `NODE_PROFILE = 3`: Cấu hình kiểm thử gộp trên 1 board ESP32 (`esp32_01`) khi chưa đủ phần cứng rời.
+- `ENABLE_MOCK_SENSORS`: Khi bật (`1`), các cảm biến chưa có phần cứng (PM2.5, CO₂) tự sinh giá trị kiểm thử trong ngưỡng vật lý (`18.0 – 24.9 µg/m³`, `480 – 619 ppm`) để test toàn bộ luồng Gateway và Dashboard; khi tắt (`0`), tự động trả về `null` theo đúng quy ước thiết kế.
+
+### 2.3. Module đọc cảm biến SHT30 (I²C & CRC-8) và chuẩn bị giao tiếp PMS5003
+- **Cảm biến SHT30 (`driver/i2c.h`)**:
+  - Kết nối trên `I2C_NUM_0` Master, **SDA → GPIO 21**, **SCL → GPIO 22** (`GPIO_PULLUP_ENABLE`), tốc độ `100 kHz`, địa chỉ `0x44`.
+  - Gửi lệnh đo `0x2400`, đợi `20 ms`, đọc 6 bytes thô và kiểm tra **CRC-8** (`sht3x_crc8`, đa thức `0x31`, init `0xFF`) cho từng đại lượng trước khi tính theo công thức Sensirion:
     ```text
     Temperature (°C) = -45 + 175 × (raw_t / 65535)
     Humidity (%)     = 100 × (raw_h / 65535)
     ```
-- **Cảm biến bụi PMS5003 & Cảm biến CO₂**:
-  - Đã xây dựng sẵn cấu trúc phần mềm giải mã khung 32 bytes của PMS5003 qua `UART_NUM_2` (`GPIO 16` – RX2, `GPIO 17` – TX2, `9600 baud 8N1`, bắt header `0x42 0x4D` + Checksum 16-bit) trong [`src/main.c`](file:///home/phan-hoang/do_an_1/firmware_esp32/src/main.c).
-  - Trong firmware chạy thực tế [`main/main.c`](file:///home/phan-hoang/do_an_1/firmware_esp32/main/main.c), do chưa có phần cứng PMS5003 và cảm biến CO₂, cấu trúc `g_pms_data.is_valid` giữ trạng thái `false` để xuất giá trị `null` cho `pm25_ug_m3` và `co2_ppm` theo đúng quy ước thiết kế.
+- **Cảm biến PMS5003 & CO₂**: Đã thiết kế sẵn parser UART2 (`GPIO 16/17`, `9600 baud 8N1`, header `0x42 0x4D` + Checksum 16-bit) trong [`src/main.c`](file:///home/phan-hoang/do_an_1/firmware_esp32/src/main.c) để ghép phần cứng ở M4.
 
-### 2.3. Module đóng gói bản tin JSON chuẩn Schema M0/M1 (`cJSON`)
-Hàm `build_telemetry_json()` sử dụng thư viện `cJSON` để tạo bản tin tương thích hoàn toàn với bộ lọc `validator.py` phía Gateway:
-- **`schema_version`**: `1`.
-- **`node_id`**: `"esp32_01"` (có thể đổi thành `"esp32_02"` khi nạp cho board thứ hai).
-- **`message_id`**: Sinh tự động tăng dần theo định dạng `<node_id>-<seq:06lu>` (ví dụ `esp32_01-000001`) phục vụ cơ chế chống trùng lặp dữ liệu (Deduplication) trên Gateway.
-- **`timestamp`**: Chuỗi thời gian chuẩn ISO 8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
-- **`sensors`**: Chứa `temperature_c`, `humidity_pct` (làm tròn 2 chữ số thập phân từ SHT3x; trả `null` nếu đọc lỗi), `pm25_ug_m3: null`, và `co2_ppm: null`.
-
-### 2.4. Module Wi-Fi Auto-Reconnect không chặn & Giả lập sự cố phần cứng
-Cơ chế tự phục hồi kết nối mạng được triển khai theo mô hình hướng sự kiện (**Event-Driven**) trên FreeRTOS trong [`main/main.c`](file:///home/phan-hoang/do_an_1/firmware_esp32/main/main.c):
-
-1. **Quản lý trạng thái bằng Event Group**:
-   - Tạo `s_wifi_event_group` với bit cờ `WIFI_CONNECTED_BIT` (`BIT0`).
-   - Task `sensor_telemetry_task` chạy định kỳ mỗi `5000 ms` bằng `xTaskGetTickCount()`, đọc trạng thái mạng qua `xEventGroupGetBits()` mà không bị chặn. Nhờ vậy, khi Wi-Fi đứt kết nối, ESP32 vẫn duy trì đọc cảm biến SHT3x và đóng gói dữ liệu đều đặn mà không treo CPU hay kích hoạt Watchdog Timer.
-2. **Xử lý tự kết nối lại (`wifi_event_handler`)**:
-   - Khi khởi động (`WIFI_EVENT_STA_START`): Tự động gọi `esp_wifi_connect()` kết nối tới điểm phát sóng (`Home Cofee`, chuẩn `WIFI_AUTH_WPA2_PSK`).
-   - Khi nhận được IP (`IP_EVENT_STA_GOT_IP`): Đặt lại biến đếm thử lại `s_retry_count = 0` và bật bit `WIFI_CONNECTED_BIT`.
-   - Khi rớt kết nối (`WIFI_EVENT_STA_DISCONNECTED`): Xóa bit `WIFI_CONNECTED_BIT`, tăng `s_retry_count`, ghi log cảnh báo mất kết nối. Nếu không đang ở chế độ giả lập ngắt thủ công (`!s_manual_disconnect_simulation`), firmware chờ `2000 ms` rồi tự động gọi lại `esp_wifi_connect()` ngầm.
-3. **Giả lập ngắt/kết nối bằng nút nhấn phần cứng (`button_monitor_task`)**:
-   - Cấu hình nút **BOOT** (`GPIO_NUM_0`, kéo lên nội `GPIO_PULLUP_ENABLE`, chống rung `50 ms`).
-   - Mỗi lần nhấn nút `BOOT`, hệ thống đảo trạng thái `s_manual_disconnect_simulation`: chủ động gọi `esp_wifi_disconnect()` để giả lập sự cố rớt mạng tại chỗ, và gọi lại `esp_wifi_connect()` ở lần nhấn tiếp theo để kiểm chứng quá trình tự kết nối lại.
+### 2.4. Module MQTT EMQX, Đồng bộ thời gian UTC (SNTP + HTTP Fallback) & NVS Sequence
+1. **MQTT Client (`esp-mqtt`)**:
+   - Kết nối tới `mqtt://broker.emqx.io:1883`, publish vào topic **`UIT_N06/IoT/Linux/ESP/Gateway`** với **QoS 0** mỗi `5 giây`.
+   - `client_id` tự động gắn 3 byte cuối địa chỉ MAC (`uit_n06_<node_id>_<mac>`) tránh đụng kết nối trên broker công cộng.
+2. **Đồng bộ giờ thực UTC (`...Z`) không bị kẹt UDP**:
+   - Khởi tạo SNTP (`time.google.com`). Trường hợp router/ISP chặn hoặc chậm gói UDP cổng 123 làm firmware đứng ở `SNTP: Đang đồng bộ...`, hàm `sync_time_via_http_fallback()` tự động gửi `HTTP HEAD` tới `http://clients3.google.com/generate_204` qua TCP cổng 80, phân tích `Date:` header (RFC-1123) và cập nhật thời gian hệ thống qua `settimeofday()`.
+3. **Chống trùng `message_id` qua NVS Flash**:
+   - Sử dụng `nvs_open("telemetry", ...)` lưu lại `seq_num` sau mỗi lần publish (`esp32_01-000001`, `000002`...), bảo đảm không bị reset về `1` khi mất điện hay khởi động lại.
+4. **Auto-Reconnect Wi-Fi & MQTT không chặn**:
+   - Quản lý bằng `EventGroupHandle_t` (`WIFI_CONNECTED_BIT`, `MQTT_CONNECTED_BIT`). Khi đứt Wi-Fi hoặc MQTT, task cảm biến vẫn đọc đều đặn không treo WDT; có sẵn nút nhấn **BOOT (`GPIO_NUM_0`)** để giả lập ngắt và phục hồi kết nối tại chỗ.
 
 ---
 
 ## 3. KẾT QUẢ THỰC NGHIỆM & THÀNH QUẢ ĐẠT ĐƯỢC
 
-### 3.1. Biên dịch, xử lý lỗi phần cứng và nạp thành công trên board ESP32 thật
-- **Biên dịch bằng ESP-IDF v5.5.6**:
-  - Đã giải quyết lỗi thiếu khai báo phụ thuộc `cJSON.h` bằng cách bổ sung `json` vào danh sách `REQUIRES` trong [`main/CMakeLists.txt`](file:///home/phan-hoang/do_an_1/firmware_esp32/main/CMakeLists.txt).
-  - Quá trình biên dịch hoàn tất không lỗi, sinh ra file nhị phân `build/firmware_esp32.bin` với kích thước `0xca5e0` bytes (`828896` bytes chưa nén, còn trống `21%` phân vùng app mặc định).
-- **Xử lý lỗi nạp Flash trên board ESP32 thứ hai**:
-  - Khi thực hiện nạp firmware lần đầu cho board mới (`ESP32-D0WD-V3 revision v3.1`, MAC `a4:f0:0f:65:8e:f8`, Flash `4MB`) ở tốc độ mặc định `460800 baud`, mạch gặp lỗi mất đồng bộ serial (`A fatal error occurred: Unable to verify flash chip connection (No serial data received.)` kèm cảnh báo sai tần số thạch anh `15.55MHz`).
-  - **Giải pháp đã kiểm chứng**: Cấp quyền truy cập cổng `/dev/ttyUSB0` trên Linux và cố định tốc độ nạp về **`115200 baud`** (`idf.py -p /dev/ttyUSB0 -b 115200 flash`). Kết quả nhận diện chuẩn thạch anh `40MHz`, ghi thành công `26224` bytes bootloader (`0x1000`), `3072` bytes partition table (`0x8000`) và `828896` bytes firmware ứng dụng (`0x10000`), kiểm tra `Hash of data verified` đạt `100%`.
-- **Dùng chung mã nguồn cho 02 board ESP32**:
-  - Đã xác nhận cả board ESP32 cũ và board ESP32 mới đều sử dụng chung một bộ mã nguồn, cùng sơ đồ đấu dây I²C (`GPIO 21 / 22`); khi triển khai 2 node chỉ cần thay đổi macro `NODE_ID` (`esp32_01` / `esp32_02`).
+### 3.1. Biên dịch, xử lý lỗi nạp Flash và kiểm chứng trên 02 board ESP32
+- Biên dịch sạch trên **ESP-IDF v5.5.6**, sinh file `build/firmware_esp32.bin` kích thước `0xf0f50` bytes.
+- Khắc phục lỗi mất đồng bộ serial ở `460800 baud` trên chip `ESP32-D0WD-V3 (revision v3.1)` (MAC `a4:f0:0f:65:8e:f8`, Flash `4MB`) bằng cách nạp ổn định ở tốc độ **`115200 baud`** (`idf.py -p /dev/ttyUSB0 -b 115200 flash monitor`).
+- Đã kiểm chứng cả **02 board ESP32** đều dùng chung một bộ mã nguồn.
 
-### 3.2. Kết quả chạy thực tế cảm biến SHT3x, đóng gói JSON và Auto-Reconnect
-Khi cấp nguồn và mở giám sát `idf.py -p /dev/ttyUSB0 monitor`, firmware thực thi đồng thời các tác vụ theo đúng thiết kế:
-1. **Đọc SHT3x & đóng gói JSON**: Cứ mỗi `5 giây`, `sensor_telemetry_task` đọc thành công giá trị nhiệt độ và độ ẩm qua I²C với kiểm tra CRC-8, đồng thời in thông tin trạng thái và chuỗi JSON `cJSON` chuẩn Schema M0/M1 (ví dụ cấu trúc đầu ra thực tế của chương trình):
-   ```text
-   ==================================================
-     CE201 - NODE TELEMETRY & AUTO-RECONNECT DEMO
-   ==================================================
-   [SHT3x]   Nhiệt độ : <giá trị đo> °C | Độ ẩm : <giá trị đo> %
-   [PMS5003] Chưa lắp đặt phần cứng (pm25_ug_m3: null)
-   [STATUS]  ✅ MẠNG WI-FI: ĐÃ KẾT NỐI (Sẵn sàng truyền tới Gateway)
-   [JSON]    Payload (... bytes): {"schema_version":1,"node_id":"esp32_01","message_id":"esp32_01-000001","timestamp":"2026-11-13T11:00:05Z","sensors":{"temperature_c":...,"humidity_pct":...,"pm25_ug_m3":null,"co2_ppm":null}}
-   ==================================================
-   ```
-2. **Kiểm chứng Auto-Reconnect Wi-Fi**:
-   - ESP32 tự động kết nối vào Wi-Fi AP cấu hình (`Home Cofee`) và bật `WIFI_CONNECTED_BIT` ngay khi nhận được IP (`IP_EVENT_STA_GOT_IP`).
-   - Khi nhấn nút **BOOT (`GPIO 0`)** trên board để ngắt Wi-Fi, hệ thống lập tức phát hiện `WIFI_EVENT_STA_DISCONNECTED`, chuyển trạng thái sang mất kết nối nhưng vẫn tiếp tục đọc SHT3x đều đặn mỗi 5 giây không bị treo.
-   - Khi kích hoạt phục hồi kết nối, firmware tự động gọi `esp_wifi_connect()`, nhận lại địa chỉ IP và khôi phục trạng thái sẵn sàng truyền tin.
+### 3.2. Kết quả chạy thực tế End-to-End (ESP32 → EMQX → Gateway → Dashboard)
+- **Kết nối & Đọc cảm biến SHT30 trên ESP32 thật**:
+  - Ngày `29/11/2026` lúc `17:56`, ESP32 kết nối thành công Wi-Fi (`AE37`) và EMQX (`broker.emqx.io:1883`), đọc thực tế SHT30 đạt **`31.49 °C`**, độ ẩm **`67.97 %`**.
+  - Sau khi bổ sung cơ chế lấy giờ UTC dự phòng qua HTTP (`sync_time_via_http_fallback()`), ESP32 đồng bộ được giờ thực và gửi bản tin JSON chuẩn lên `UIT_N06/IoT/Linux/ESP/Gateway` mỗi 5 giây.
+- **Hiển thị thực tế trên Dashboard (`iMX6_Gateway`)**:
+  - Lúc `17:58 – 18:03` ngày `29/11/2026`, Dashboard ghi nhận **`iMX6_Gateway • ONLINE`** (*System Normal*):
+    * **Số liệu đo thật từ SHT30**: Temperature **`31.6 °C`** (*Warm*), Humidity **`68.6 %`** (*Optimal*; mốc `17:58 – 18:03` hiển thị `31.6 °C / 68.5 %`), biểu đồ lịch sử cập nhật trực tiếp.
+    * **Số liệu mô phỏng test luồng (`ENABLE_MOCK_SENSORS = 1`)**: PM2.5 **`23.6 µg/m³`** (*Moderate*), CO₂ **`513 ppm`** (*Good*). *(Đây là giá trị giả lập dùng để kiểm chứng đầy đủ 4 kênh Dashboard trong khi chờ phần cứng thật ở M4).*
 
 ---
 
 ## 4. CÁC HẠN CHẾ TỒN ĐỌNG VÀ HƯỚNG HOÀN THIỆN TIẾP THEO
 
-| Hạng mục tồn đọng | Hiện trạng thực tế | Hướng giải quyết tiếp theo |
+| Hạng mục tồn đọng | Hiện trạng thực tế | Hướng giải quyết tiếp theo (M4) |
 | :--- | :--- | :--- |
-| **Chưa có phần cứng PMS5003 và CO₂** | Đã có code driver UART2 cho PMS5003 trong [`src/main.c`](file:///home/phan-hoang/do_an_1/firmware_esp32/src/main.c), nhưng chưa có linh kiện thật nên `pm25_ug_m3` và `co2_ppm` vẫn xuất `null`. | Bổ sung module PMS5003 (`GPIO 16/17`, nguồn `5V`) và cảm biến CO₂ (SCD4x hoặc MH-Z19B) để đo dữ liệu thực tế. |
-| **Chưa tích hợp gửi tin trực tiếp tới Gateway MYIR** | `main/main.c` mới hoàn thiện đến tầng kết nối Wi-Fi Auto-Reconnect và xuất bản tin JSON ra cổng Serial. | Tích hợp thư viện `esp-mqtt` hoặc `esp_http_client` để gửi bản tin JSON trực tiếp tới IP/Port của Gateway i.MX6 khi `WIFI_CONNECTED_BIT` bật. |
-| **Chưa chạy song song 02 node vật lý về Gateway** | Đã có 02 board ESP32 dùng chung mã nguồn nhưng chưa ghép chạy đồng thời gửi về Gateway thật. | Nạp `NODE_ID` khác nhau (`esp32_01`, `esp32_02`) lên 2 board và chạy thử nghiệm liên thông cùng Gateway của Mai Thế Hùng. |
-| **Cấu hình bảo mật thông tin Wi-Fi** | Thông tin SSID/Password đang khai báo trực tiếp bằng `#define` phục vụ thử nghiệm tại chỗ. | Đưa các thông số Wi-Fi và địa chỉ Gateway vào `Kconfig` (`menuconfig`) để không lưu thông tin nhạy cảm trên Git công khai. |
+| **Chưa có phần cứng PMS5003 và CO₂** | PM2.5 và CO₂ đang chạy ở chế độ giả lập test luồng (`ENABLE_MOCK_SENSORS = 1`). | Tuần 10: Lắp đặt phần cứng PMS5003 (`GPIO 16/17`, `5V`) và cảm biến CO₂ thật, đưa `ENABLE_MOCK_SENSORS` về `0` để đo số liệu thực tế 100%. |
+| **Chưa chạy song song 02 board ESP32 thật** | Đã có 02 board dùng chung source nhưng mới test End-to-End với 01 node (`esp32_01`). | Nạp `NODE_PROFILE = 1` (`esp32_01`) và `NODE_PROFILE = 2` (`esp32_02`) cho 2 board chạy đồng thời. |
+| **Chưa chạy thử nghiệm dài hạn 24 giờ** | Chưa đo uptime 24 giờ và ngắt mạng 30 phút cho toàn hệ thống. | Thực hiện ở Tuần 11 phục vụ báo cáo thực nghiệm Mốc M4. |
+| **Bảo mật thông tin Wi-Fi** | Thông số SSID/Password thử nghiệm đang khai báo trong `main/main.c`. | Chuyển sang `Kconfig` (`menuconfig`) để không lưu mật khẩu Wi-Fi trên GitHub công khai. |
 
 ---
 
 ## 5. QUẢN LÝ MÃ NGUỒN GITHUB
 
 - **Repository Firmware ESP32 (Phan Xuân Hoàng)**: [`https://github.com/PhanHoang2911/-Iot-ESP32-Sensor-Node`](https://github.com/PhanHoang2911/-Iot-ESP32-Sensor-Node)
-- **Các commit đã ghi nhận trên nhánh `main`**:
+- **Các commit đã đẩy lên nhánh `main`**:
   - `6576d5f` – `feat(esp32): hoàn thành firmware mốc M2 đo SHT3x, chuẩn hóa JSON Schema M0/M1 và báo cáo tiến độ`
   - `9a6867d` – `docs: bổ sung README.md chuẩn hóa cho repository GitHub của Phan Xuân Hoàng`
   - `77e68c9` – `build: cấu hình component main chuẩn ESP-IDF v5.5 và biên dịch thành công binary`
   - `cf0d37f` – `feat(wifi): hoàn thiện tính năng auto-reconnect Wi-Fi và hỗ trợ nút BOOT giả lập ngắt mạng`
+  - `611be7f` – `feat(mqtt): tích hợp MQTT EMQX, đồng bộ SNTP UTC, lưu NVS sequence và cấu hình đa node`
+  - *(Bản sửa cục bộ mới nhất đã biên dịch `0xf0f50` bytes bổ sung topic `UIT_N06/IoT/Linux/ESP/Gateway`, `QoS 0` và `sync_time_via_http_fallback()`, sẵn sàng commit & push lên nhánh `main`)*
