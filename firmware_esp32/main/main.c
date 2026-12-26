@@ -6,7 +6,7 @@
  * Đề tài: Xây dựng mạng node thu thập dữ liệu môi trường trên nền tảng nhúng Linux i.MX6 (MYIR)
  *
  * Hỗ trợ dùng chung 1 source code cho cả 2 Node:
- *  - NODE_PROFILE = 1 -> esp32_01 (SHT30 + PMS5003, co2_ppm = null)
+ *  - NODE_PROFILE = 1 -> esp32_01 (SHT30 + Sharp GP2Y1010AU0F / PMS5003, co2_ppm = null)
  *  - NODE_PROFILE = 2 -> esp32_02 (SHT30 + EZO-CO2, pm25_ug_m3 = null)
  *  - NODE_PROFILE = 3 -> esp32_01 (Test gộp SHT30 thật + mock PM2.5 & CO2 trên 1 ESP)
  */
@@ -25,6 +25,10 @@
 #include "driver/i2c.h"
 #include "driver/uart.h"
 #include "driver/gpio.h"
+#include "esp_adc/adc_oneshot.h"
+#include "esp_adc/adc_cali.h"
+#include "esp_adc/adc_cali_scheme.h"
+#include "esp_rom_sys.h"
 #include "esp_log.h"
 #include "esp_err.h"
 #include "esp_wifi.h"
@@ -50,7 +54,11 @@ static const char *TAG = "ESP32_NODE";
 
 // 1 = Giả lập cảm biến khi chưa lắp phần cứng (hoặc chưa nhận được dữ liệu thật)
 // 0 = Cảm biến chưa lắp phần cứng sẽ gửi null đúng chuẩn báo cáo M0/M1
-#define ENABLE_MOCK_SENSORS     1
+#define ENABLE_MOCK_SENSORS     0
+
+// 1 = Đọc cảm biến bụi Sharp GP2Y1010AU0F thật qua ADC1 + LED pulse (GPIO 35 / GPIO 25)
+// 0 = Không dùng Sharp
+#define USE_REAL_SHARP          1
 
 // 1 = Đọc PMS5003 thật qua UART2 (GPIO 16/17); 0 = chưa lắp PMS5003
 #define USE_REAL_PMS5003        0
@@ -74,6 +82,10 @@ static const char *TAG = "ESP32_NODE";
 
 #if (USE_PMS5003 && USE_REAL_PMS5003) && (USE_CO2 && USE_REAL_CO2)
     #error "PMS5003 và EZO-CO2 dùng chung UART_NUM_2 (GPIO 16/17), không thể bật thật cả hai trên cùng 1 ESP!"
+#endif
+
+#if (USE_PMS5003 && USE_REAL_SHARP && USE_REAL_PMS5003)
+    #error "Chỉ chọn 1 cảm biến bụi thật: USE_REAL_SHARP hoặc USE_REAL_PMS5003!"
 #endif
 
 // ==========================================
@@ -123,6 +135,18 @@ static esp_mqtt_client_handle_t s_mqtt_client = NULL;
     #ifndef UART_SCLK_DEFAULT
         #define UART_SCLK_DEFAULT UART_SCLK_APB
     #endif
+#endif
+
+// ADC1 + GPIO cho cảm biến bụi Sharp GP2Y1010AU0F
+#if USE_PMS5003 && USE_REAL_SHARP
+    #define SHARP_LED_GPIO          GPIO_NUM_25  // Pin 3 (LED) của Sharp
+    #define SHARP_ADC_UNIT          ADC_UNIT_1
+    #define SHARP_ADC_CHANNEL       ADC_CHANNEL_7 // GPIO 35 (ADC1_CH7) <- cầu phân áp Vo
+    #define SHARP_LED_ACTIVE_LEVEL  0            // Kích xung mức LOW (0) theo datasheet Sharp
+    #define SHARP_DIV_R1_KOHM       10.0         // R1 từ Vo -> GPIO 35
+    #define SHARP_DIV_R2_KOHM       10.0         // R2 từ GPIO 35 -> GND
+    #define SHARP_VOC_VOLTS         0.45         // Điện áp nền hiệu chỉnh theo cảm biến thực tế (~0.51V-0.56V)
+    #define SHARP_SAMPLE_COUNT      10
 #endif
 
 typedef struct {
@@ -704,6 +728,133 @@ static void ezo_co2_process_stream(void) {
 }
 #endif
 
+#if USE_PMS5003 && USE_REAL_SHARP
+static adc_oneshot_unit_handle_t s_sharp_adc_handle = NULL;
+static adc_cali_handle_t s_sharp_cali_handle = NULL;
+static bool s_sharp_cali_ok = false;
+static double g_sharp_last_vo = 0.0;
+static int g_sharp_last_mv = 0;
+static int g_sharp_last_off_mv = 0;
+
+static void sharp_dust_init(void) {
+    gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << SHARP_LED_GPIO),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&io_conf));
+    gpio_set_level(SHARP_LED_GPIO, !SHARP_LED_ACTIVE_LEVEL);
+
+    adc_oneshot_unit_init_cfg_t init_cfg = {
+        .unit_id = SHARP_ADC_UNIT,
+    };
+    ESP_ERROR_CHECK(adc_oneshot_new_unit(&init_cfg, &s_sharp_adc_handle));
+
+    adc_oneshot_chan_cfg_t chan_cfg = {
+        .bitwidth = ADC_BITWIDTH_12,
+        .atten = ADC_ATTEN_DB_12,
+    };
+    ESP_ERROR_CHECK(adc_oneshot_config_channel(s_sharp_adc_handle, SHARP_ADC_CHANNEL, &chan_cfg));
+
+#if ADC_CALI_SCHEME_LINE_FITTING_SUPPORTED
+    adc_cali_line_fitting_config_t cali_cfg = {
+        .unit_id = SHARP_ADC_UNIT,
+        .atten = ADC_ATTEN_DB_12,
+        .bitwidth = ADC_BITWIDTH_12,
+    };
+    if (adc_cali_create_scheme_line_fitting(&cali_cfg, &s_sharp_cali_handle) == ESP_OK) {
+        s_sharp_cali_ok = true;
+    }
+#endif
+
+    ESP_LOGI(TAG, "[SHARP] Đã mở GPIO %d (LED) & GPIO 35 ADC1_CH7 (R1=%.1fk, R2=%.1fk)",
+             (int)SHARP_LED_GPIO, SHARP_DIV_R1_KOHM, SHARP_DIV_R2_KOHM);
+}
+
+static bool sharp_dust_read(double *pm25_out) {
+    if (s_sharp_adc_handle == NULL) {
+        return false;
+    }
+
+    long mv_on_sum = 0;
+    long mv_off_sum = 0;
+    int valid_on = 0;
+    int valid_off = 0;
+
+    // 2 xung làm nóng ổn định tụ 220uF trước khi đo
+    for (int i = 0; i < 2; i++) {
+        gpio_set_level(SHARP_LED_GPIO, SHARP_LED_ACTIVE_LEVEL);
+        esp_rom_delay_us(320);
+        gpio_set_level(SHARP_LED_GPIO, !SHARP_LED_ACTIVE_LEVEL);
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
+    for (int i = 0; i < SHARP_SAMPLE_COUNT; i++) {
+        int raw_off = 0;
+        if (adc_oneshot_read(s_sharp_adc_handle, SHARP_ADC_CHANNEL, &raw_off) == ESP_OK) {
+            int mv_off = 0;
+            if (s_sharp_cali_ok && adc_cali_raw_to_voltage(s_sharp_cali_handle, raw_off, &mv_off) == ESP_OK) {
+                mv_off_sum += mv_off;
+            } else {
+                mv_off_sum += (int)((double)raw_off * 3300.0 / 4095.0);
+            }
+            valid_off++;
+        }
+
+        gpio_set_level(SHARP_LED_GPIO, SHARP_LED_ACTIVE_LEVEL);
+        esp_rom_delay_us(280);
+
+        int raw = 0;
+        esp_err_t err = adc_oneshot_read(s_sharp_adc_handle, SHARP_ADC_CHANNEL, &raw);
+
+        esp_rom_delay_us(40);
+        gpio_set_level(SHARP_LED_GPIO, !SHARP_LED_ACTIVE_LEVEL);
+
+        if (err == ESP_OK) {
+            int mv = 0;
+            if (s_sharp_cali_ok && adc_cali_raw_to_voltage(s_sharp_cali_handle, raw, &mv) == ESP_OK) {
+                mv_on_sum += mv;
+            } else {
+                mv_on_sum += (int)((double)raw * 3300.0 / 4095.0);
+            }
+            valid_on++;
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
+    if (valid_on == 0) {
+        return false;
+    }
+
+    int avg_mv = (int)(mv_on_sum / valid_on);
+    int avg_off_mv = (valid_off > 0) ? (int)(mv_off_sum / valid_off) : 0;
+    double v_adc = (double)avg_mv / 1000.0;
+    double vo = v_adc * ((SHARP_DIV_R1_KOHM + SHARP_DIV_R2_KOHM) / SHARP_DIV_R2_KOHM);
+
+    g_sharp_last_mv = avg_mv;
+    g_sharp_last_off_mv = avg_off_mv;
+    g_sharp_last_vo = vo;
+
+    // Sharp khi có nguồn luôn có điện áp nền >= ~0.35V; dưới 0.15V nghĩa là chưa gắn/chưa có nguồn
+    if (vo < 0.15) {
+        return false;
+    }
+
+    double density_ug_m3 = (vo - SHARP_VOC_VOLTS) * 200.0;
+    if (density_ug_m3 < 0.0) {
+        density_ug_m3 = 0.0;
+    } else if (density_ug_m3 > 1000.0) {
+        density_ug_m3 = 1000.0;
+    }
+
+    *pm25_out = (double)((int)(density_ug_m3 * 10.0 + 0.5)) / 10.0;
+    return true;
+}
+#endif
+
 static void collect_extra_sensors(extra_sensors_t *out, bool *pm25_is_real, bool *co2_is_real) {
     out->pm25_valid = false;
     out->co2_valid = false;
@@ -711,7 +862,16 @@ static void collect_extra_sensors(extra_sensors_t *out, bool *pm25_is_real, bool
     *co2_is_real = false;
 
 #if USE_PMS5003
-    #if USE_REAL_PMS5003
+    #if USE_REAL_SHARP
+    {
+        double sharp_pm25 = 0.0;
+        if (sharp_dust_read(&sharp_pm25)) {
+            out->pm25_ug_m3 = sharp_pm25;
+            out->pm25_valid = true;
+            *pm25_is_real = true;
+        }
+    }
+    #elif USE_REAL_PMS5003
     if (g_pms_data.is_valid) {
         out->pm25_ug_m3 = (double)g_pms_data.pm2_5_atm;
         out->pm25_valid = true;
@@ -843,12 +1003,20 @@ static void sensor_telemetry_task(void *pvParameters) {
 
 #if USE_PMS5003
             if (extra.pm25_valid) {
+    #if USE_REAL_SHARP
+                printf("[%s] PM2.5 = %.1f ug/m3 (%s, Vo=%.2fV, ON=%dmV, OFF=%dmV)\n",
+                       pm25_is_real ? "SHARP  " : "MOCK   ",
+                       extra.pm25_ug_m3,
+                       pm25_is_real ? "thật" : "giả lập",
+                       g_sharp_last_vo, g_sharp_last_mv, g_sharp_last_off_mv);
+    #else
                 printf("[%s] PM2.5 = %.1f ug/m3 (%s)\n",
                        pm25_is_real ? "PMS5003" : "MOCK   ",
                        extra.pm25_ug_m3,
                        pm25_is_real ? "thật" : "giả lập");
+    #endif
             } else {
-                printf("[PMS5003] Chưa lắp phần cứng (pm25_ug_m3 = null)\n");
+                printf("[DUST   ] Chưa lắp phần cứng (pm25_ug_m3 = null)\n");
             }
 #endif
 
@@ -917,7 +1085,9 @@ void app_main(void) {
     ESP_ERROR_CHECK(i2c_master_init());
     ESP_LOGI(TAG, "[I2C] Đã mở cổng I2C cho SHT3x (GPIO 21, 22)");
 
-#if USE_PMS5003 && USE_REAL_PMS5003
+#if USE_PMS5003 && USE_REAL_SHARP
+    sharp_dust_init();
+#elif USE_PMS5003 && USE_REAL_PMS5003
     sensor_uart2_init();
     ESP_LOGI(TAG, "[UART2] Đã mở UART2 cho PMS5003 (RX=%d, TX=%d)", SENSOR_RX_PIN, SENSOR_TX_PIN);
 #elif USE_CO2 && USE_REAL_CO2
